@@ -507,3 +507,20 @@ state, not a failure.
       is probably unaffected — to be confirmed, not assumed. The `-0.6f` carpet offset and
       whether riders visibly render seated remain **unverified by anyone**. Leave unchecked with the owner and date above until the team has run it; an unchecked box here does not block a release, but an unrecorded obligation is a gate 12 failure.
 - [ ] Public deployment reachability confirmed during that pass: `play.xpfarm.org` reaches the intended Java and Bedrock entry points.
+
+## Release log — v0.2.0 (2026-12-13, Paper 26.3 security and CPU pass)
+
+- **Scope.** Retarget to Paper 26.3 (paper-api `26.3.build.273-stable`, `api-version: '26.3'`;
+  26.1.2 unsupported since 2026-07-26), fixes from the Codex Sol 5.6 / Daybreak Blue security
+  review (see this repo's commit log), and workflow actions pinned to commit SHAs.
+- **Gate 6.** `mvn clean verify` on Java 25.0.3: Tests run: 135, Failures: 0, Errors: 0, Skipped: 0, BUILD SUCCESS.
+- **Gate 7a/7b.** Full-roster `xpfarm-test-stack matrix up --from-local` on Paper 26.3
+  (protocol 777): 23/23 PRESENT, no plugin errors in the boot log. Idle and synthetic-load
+  JFR profiles via `tools/xpfarm-cpu-profile`; tick time 0.1 ms. No client join was performed.
+- **Gate 8b/9.** Main run `49171046771` completed/success; tag run
+  `49171509680` completed/success; assets are exactly one JAR plus `SHA256SUMS.txt`, no
+  `original-*`; `sha256sum --check`: `magic-carpet-0.2.0.jar: OK`.
+- **Published as a prerelease on purpose.** Production reported Paper 26.2 on 2026-12-13, and a
+  26.3 `api-version` will not load there. The updater follows the latest *stable* release, so
+  production keeps the previous version until the operator moves the server to 26.3 and the
+  release is flipped with `gh release edit v0.2.0 --prerelease=false --latest`.
