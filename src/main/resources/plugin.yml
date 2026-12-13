@@ -1,7 +1,7 @@
 name: MagicCarpet
 version: '${project.version}'
 main: org.xpfarm.magiccarpet.MagicCarpetPlugin
-api-version: '26.1'
+api-version: '26.3'
 author: Carmelo Santana
 website: https://xpfarm.org
 description: 'Enchanted rug carried in either hand: jump to unfurl it, fly, sneak back down to stow it'
