@@ -180,4 +180,32 @@ final class FuelTankTest {
 
         assertFalse(tank.isBelowFraction(0.05));
     }
+
+    @Test
+    void isFullTracksDrainAndBatchedRecharge() {
+        FuelTank tank = new FuelTank(100, 50);
+        assertTrue(tank.isFull(), "a new tank is full");
+        tank.drain(1);
+        assertFalse(tank.isFull(), "one tick of drain is no longer full");
+        // Batched recharge (the manager now recharges 10 ticks' worth twice a second) must
+        // reach full and clamp there, so the manager can drop the tank from its idle loop.
+        tank.recharge(10);
+        assertTrue(tank.isFull());
+        assertEquals(1.0, tank.fraction());
+    }
+
+    @Test
+    void batchedRechargeMatchesPerTickRecharge() {
+        FuelTank perTick = new FuelTank(1200, 2400);
+        FuelTank batched = new FuelTank(1200, 2400);
+        perTick.drain(1200);
+        batched.drain(1200);
+        for (int i = 0; i < 100; i++) {
+            perTick.recharge(1);
+        }
+        for (int i = 0; i < 10; i++) {
+            batched.recharge(10);
+        }
+        assertEquals(perTick.fraction(), batched.fraction(), 1e-9);
+    }
 }

@@ -23,6 +23,10 @@ serious bug found in v0.1.0 — see `docs/field-reports/`.
 A charge drains while you are airborne and refills while you stand on the ground.
 Run it dry in mid-air and the carpet vanishes — you will fall, and the landing counts.
 
+Permission, world and WorldGuard-region rules are checked when you deploy and again once a
+second while you fly. If flight stops being allowed (the permission is revoked, or you fly into
+a disabled world or a no-flight region), the carpet is stowed and that fall does no damage.
+
 ## Commands
 
 | Command | Permission | Description |
@@ -37,7 +41,7 @@ Alias: `/magiccarpet`.
 
 | Node | Default | Gates |
 | --- | --- | --- |
-| `magiccarpet.use` | `true` | Deploying a carpet |
+| `magiccarpet.use` | `true` | Deploying a carpet and staying airborne (rechecked every second) |
 | `magiccarpet.craft` | `true` | Crafting the rug |
 | `magiccarpet.admin` | `op` | `/carpet give`, `/carpet reload` |
 

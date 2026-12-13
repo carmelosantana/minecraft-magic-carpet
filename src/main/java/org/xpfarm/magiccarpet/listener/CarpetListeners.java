@@ -215,12 +215,28 @@ public final class CarpetListeners implements Listener {
         carpetManager.dismiss(player, CarpetManager.DismissCause.COMBAT);
     }
 
+    /**
+     * Cancels the landing damage of a rider the server took off their carpet mid-air (see
+     * {@code CarpetManager.DismissCause#DISALLOWED}). Runs early so other plugins see the
+     * cancellation; the cheap cause check comes first so ordinary damage costs nothing.
+     */
+    @EventHandler(priority = EventPriority.LOW, ignoreCancelled = true)
+    public void onFallDamage(EntityDamageEvent event) {
+        if (event.getCause() != EntityDamageEvent.DamageCause.FALL) {
+            return;
+        }
+        if (event.getEntity() instanceof Player player && carpetManager.consumeFallProtection(player)) {
+            event.setCancelled(true);
+        }
+    }
+
     /** Tears down flight and drops the persisted fuel tank on disconnect. */
     @EventHandler
     public void onPlayerQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
         carpetManager.dismiss(player, CarpetManager.DismissCause.QUIT);
         carpetManager.clearFuelTank(player);
+        carpetManager.clearFallProtection(player);
         combatGrace.clear(player.getUniqueId());
         jumpPresses.clear(player.getUniqueId());
     }

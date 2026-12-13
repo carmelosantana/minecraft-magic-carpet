@@ -79,6 +79,15 @@ public final class FuelTank {
         return Math.max(0, Math.min(1, value));
     }
 
+    /**
+     * True when the tank holds its full capacity. A full tank needs no further recharge ticks,
+     * so the manager drops it from its tracking map instead of probing the ground under its
+     * owner every tick; a fresh tank built from config is identical to a full one.
+     */
+    public boolean isFull() {
+        return charge >= capacityTicks;
+    }
+
     /** Sets charge to full. */
     public void refill() {
         charge = capacityTicks;

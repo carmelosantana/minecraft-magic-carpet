@@ -65,6 +65,10 @@ import org.xpfarm.magiccarpet.visual.EditionResolver;
  * for both modes — no {@code mount != null ? mount : player} substitution is needed anywhere
  * in this class.
  *
+ * <p><strong>Idle cost.</strong> {@link #tick} returns before touching anything when no one is
+ * flying, no tank is refilling (full tanks are dropped) and no fall protection is pending, so
+ * the 1-tick task is three map-emptiness checks on an idle server.
+ *
  * <p><strong>Tick guarding.</strong> The repeating task runs at 1-tick period. Each player's
  * slice of the tick body is wrapped in its own {@code try/catch}: an exception there is logged
  * once with that player's name and ends only their session, exactly as required — a thrown
@@ -100,6 +104,30 @@ public final class CarpetManager {
      */
     private static final int VIEWER_REFRESH_INTERVAL_TICKS = 20;
 
+    /**
+     * How often an in-flight session is re-checked against {@link FlightGuard#checkDeploy}
+     * (permission, world list, WorldGuard region), using the rider's current position. Once a
+     * second: a deploy-only check let a rider keep flying after their permission was revoked or
+     * after they flew into a denied world or region. Offset by half the period from the viewer
+     * refresh so the two never land on the same tick.
+     */
+    static final int REVALIDATE_INTERVAL_TICKS = 20;
+    private static final int REVALIDATE_TICK_OFFSET = 10;
+
+    /**
+     * Cadence of the grounded-player fuel recharge pass. Each pass recharges {@code
+     * RECHARGE_INTERVAL_TICKS} ticks' worth at once, so the refill rate is unchanged; it just
+     * probes the ground under recharging players twice a second instead of every tick.
+     */
+    static final int RECHARGE_INTERVAL_TICKS = 10;
+
+    /**
+     * Upper bound on how long a server-forced dismissal shields the rider from fall damage. A
+     * fall from the highest allowed ceiling takes a few seconds; 30 seconds is generous and still
+     * short enough that the grant cannot linger into an unrelated fall.
+     */
+    private static final int FALL_PROTECTION_TICKS = 30 * TICKS_PER_SECOND;
+
     private final Plugin plugin;
     private final EditionResolver editionResolver;
     private final FlightMode seatedFlightMode;
@@ -108,6 +136,7 @@ public final class CarpetManager {
     private final Map<UUID, CarpetSession> sessions = new ConcurrentHashMap<>();
     private final Map<UUID, FuelTank> fuelTanks = new ConcurrentHashMap<>();
     private final Set<UUID> teardownInProgress = ConcurrentHashMap.newKeySet();
+    private final FallProtection fallProtection = new FallProtection();
 
     private volatile MagicCarpetConfig config;
     private volatile FlightGuard flightGuard;
@@ -606,6 +635,27 @@ public final class CarpetManager {
      * and cannot itself depend on the teardown path that just failed.
      */
     public void tick() {
+        // Idle fast path: nobody flying, no tank still refilling, nobody falling under
+        // protection. Returns before any iterator or Bukkit call, so an empty server pays
+        // nothing for this 1-tick task.
+        if (sessions.isEmpty() && fuelTanks.isEmpty() && fallProtection.isEmpty()) {
+            return;
+        }
+        int now = Bukkit.getServer().getCurrentTick();
+        if (!sessions.isEmpty()) {
+            tickSessions();
+        }
+        if (now % RECHARGE_INTERVAL_TICKS == 0) {
+            if (!fuelTanks.isEmpty()) {
+                rechargeGroundedTanks();
+            }
+            if (!fallProtection.isEmpty()) {
+                clearLandedFallProtection(now);
+            }
+        }
+    }
+
+    private void tickSessions() {
         for (Map.Entry<UUID, CarpetSession> entry : sessions.entrySet()) {
             UUID id = entry.getKey();
             CarpetSession session = entry.getValue();
@@ -632,11 +682,24 @@ public final class CarpetManager {
                 }
             }
         }
+    }
 
+    /**
+     * Recharges grounded, non-flying players' tanks by {@link #RECHARGE_INTERVAL_TICKS} ticks'
+     * worth. A tank that is (or becomes) full is dropped from {@link #fuelTanks}: {@link
+     * #deploy} recreates a full one on demand, so a full entry carries no information and would
+     * only keep this pass running for nothing.
+     */
+    private void rechargeGroundedTanks() {
         for (Map.Entry<UUID, FuelTank> entry : fuelTanks.entrySet()) {
             UUID id = entry.getKey();
             if (sessions.containsKey(id)) {
                 continue; // airborne: fuel drains, it does not recharge
+            }
+            FuelTank tank = entry.getValue();
+            if (tank.isFull()) {
+                fuelTanks.remove(id, tank);
+                continue;
             }
             Player player = Bukkit.getPlayer(id);
             if (player == null || !player.isOnline()) {
@@ -644,7 +707,10 @@ public final class CarpetManager {
             }
             try {
                 if (RiderClearance.isGrounded(player)) {
-                    entry.getValue().recharge(1);
+                    tank.recharge(RECHARGE_INTERVAL_TICKS);
+                    if (tank.isFull()) {
+                        fuelTanks.remove(id, tank);
+                    }
                 }
             } catch (RuntimeException e) {
                 plugin.getLogger().log(Level.WARNING,
@@ -676,6 +742,12 @@ public final class CarpetManager {
      * rider who has never left the ground cannot land.
      */
     private void tickSession(Player player, CarpetSession session) {
+        int now = Bukkit.getServer().getCurrentTick();
+        if (now % REVALIDATE_INTERVAL_TICKS == REVALIDATE_TICK_OFFSET
+                && revokeIfNoLongerAllowed(player, now)) {
+            return;
+        }
+
         Input input = player.getCurrentInput();
         session.mode().tick(player, input, this.config);
 
@@ -684,7 +756,7 @@ public final class CarpetManager {
         // step so the carpet lands on the rider's post-move position, not their previous one.
         session.visual().followRider(player.getLocation());
 
-        if (Bukkit.getServer().getCurrentTick() % VIEWER_REFRESH_INTERVAL_TICKS == 0) {
+        if (now % VIEWER_REFRESH_INTERVAL_TICKS == 0) {
             refreshVisualViewers(player, session);
         }
 
@@ -701,6 +773,71 @@ public final class CarpetManager {
             case LANDED -> dismiss(player, DismissCause.LANDED);
             case FUEL_EMPTY -> dismiss(player, DismissCause.FUEL_EMPTY);
             case NONE -> applyAltitudeCeiling(player, session);
+        }
+    }
+
+    /**
+     * Re-runs the deploy-time {@link FlightGuard#checkDeploy} against the rider's current world,
+     * position and {@code magiccarpet.use} permission. When flight is no longer allowed the
+     * rider is told why, granted one-shot fall protection (see {@link FallProtection}; this is
+     * the server's decision, not theirs, so it must not cost them a fall), and dismissed with
+     * {@link DismissCause#DISALLOWED}. Returns {@code true} when the session was ended.
+     */
+    private boolean revokeIfNoLongerAllowed(Player player, int now) {
+        Location at = player.getLocation();
+        World world = at.getWorld();
+        Optional<DenyReason> denial = this.flightGuard.checkDeploy(
+                world != null ? world.getName() : "",
+                at.getBlockX(), at.getBlockY(), at.getBlockZ(),
+                player.hasPermission(USE_PERMISSION));
+        if (denial.isEmpty()) {
+            return false;
+        }
+        player.sendMessage(denial.get().message() + " Your carpet has been stowed.");
+        player.setFallDistance(0f);
+        fallProtection.grant(player.getUniqueId(), now, FALL_PROTECTION_TICKS);
+        dismiss(player, DismissCause.DISALLOWED);
+        return true;
+    }
+
+    /**
+     * Drops fall protection for players now standing on the ground (their landing, if it was
+     * going to hurt, has already been handled by {@link #consumeFallProtection}) and any grant
+     * past its expiry.
+     */
+    private void clearLandedFallProtection(int now) {
+        fallProtection.expire(now);
+        for (UUID id : fallProtection.ids()) {
+            Player player = Bukkit.getPlayer(id);
+            if (player == null || !player.isOnline()) {
+                fallProtection.clear(id);
+                continue;
+            }
+            try {
+                if (RiderClearance.isGrounded(player)) {
+                    fallProtection.clear(id);
+                }
+            } catch (RuntimeException e) {
+                fallProtection.clear(id);
+            }
+        }
+    }
+
+    /**
+     * For the fall-damage listener: {@code true} (and the grant is used up) when {@code player}
+     * was dismissed by the server mid-flight and their fall should not hurt them.
+     */
+    public boolean consumeFallProtection(Player player) {
+        if (player == null || fallProtection.isEmpty()) {
+            return false;
+        }
+        return fallProtection.consume(player.getUniqueId(), Bukkit.getServer().getCurrentTick());
+    }
+
+    /** Drops any pending fall protection for {@code player}, for the quit listener. */
+    public void clearFallProtection(Player player) {
+        if (player != null) {
+            fallProtection.clear(player.getUniqueId());
         }
     }
 
@@ -982,6 +1119,12 @@ public final class CarpetManager {
          * message or metric.
          */
         SHUTDOWN,
+        /**
+         * The once-a-second in-flight recheck found flight no longer allowed (permission
+         * revoked, or the rider flew into a denied world or WorldGuard region). The rider gets
+         * one-shot fall protection, so this ends a flight without a damaging fall.
+         */
+        DISALLOWED,
         /**
          * The tick loop's own per-player guard forcibly ended this one session after catching
          * an unexpected exception from it (see {@link CarpetManager#tick()}). Distinct from
